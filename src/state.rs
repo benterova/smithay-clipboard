@@ -13,19 +13,21 @@ use sctk::data_device_manager::data_offer::{DataOfferError, DataOfferHandler, Dr
 use sctk::data_device_manager::data_source::{CopyPasteSource, DataSourceHandler};
 use sctk::data_device_manager::{DataDeviceManagerState, WritePipe};
 use sctk::output::{OutputHandler, OutputState};
+use sctk::primary_selection::PrimarySelectionManagerState;
 use sctk::primary_selection::device::{PrimarySelectionDevice, PrimarySelectionDeviceHandler};
 use sctk::primary_selection::selection::{PrimarySelectionSource, PrimarySelectionSourceHandler};
-use sctk::primary_selection::PrimarySelectionManagerState;
 use sctk::reexports::client::protocol::wl_output::WlOutput;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::seat::pointer::{PointerData, PointerEvent, PointerEventKind, PointerHandler};
+use sctk::seat::touch::{TouchData, TouchHandler};
 use sctk::seat::{Capability, SeatHandler, SeatState};
 use sctk::shm::multi::MultiPool;
 use sctk::shm::{Shm, ShmHandler};
 use sctk::{
     delegate_compositor, delegate_data_device, delegate_output, delegate_pointer,
-    delegate_primary_selection, delegate_registry, delegate_seat, delegate_shm, registry_handlers,
+    delegate_primary_selection, delegate_registry, delegate_seat, delegate_shm, delegate_touch,
+    registry_handlers,
 };
 
 use sctk::reexports::calloop::{LoopHandle, PostAction};
@@ -36,6 +38,7 @@ use sctk::reexports::client::protocol::wl_data_source::WlDataSource;
 use sctk::reexports::client::protocol::wl_keyboard::WlKeyboard;
 use sctk::reexports::client::protocol::wl_pointer::WlPointer;
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
+use sctk::reexports::client::protocol::wl_touch::WlTouch;
 use sctk::reexports::client::{Connection, Dispatch, Proxy, QueueHandle};
 use sctk::reexports::protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
@@ -258,10 +261,13 @@ impl<T: 'static + Clone> State<T> {
     }
 
     fn send_request(&mut self, ty: Target, write_pipe: WritePipe, mime: String) {
-        let Some(mime_type) = MimeType::find_allowed(&[mime], match ty {
-            Target::Clipboard => &self.data_selection_mime_types,
-            Target::Primary => &self.primary_selection_mime_types,
-        }) else {
+        let Some(mime_type) = MimeType::find_allowed(
+            &[mime],
+            match ty {
+                Target::Clipboard => &self.data_selection_mime_types,
+                Target::Primary => &self.primary_selection_mime_types,
+            },
+        ) else {
             return;
         };
 
@@ -345,6 +351,9 @@ impl<T: 'static + Clone> SeatHandler for State<T> {
             Capability::Pointer => {
                 seat_state.pointer = self.seat_state.get_pointer(qh, &seat).ok();
             },
+            Capability::Touch => {
+                seat_state.touch = self.seat_state.get_touch(qh, &seat).ok();
+            },
             _ => (),
         }
     }
@@ -375,6 +384,14 @@ impl<T: 'static + Clone> SeatHandler for State<T> {
                     }
                 }
             },
+            Capability::Touch => {
+                seat_state.fingers.clear();
+                if let Some(touch) = seat_state.touch.take() {
+                    if touch.version() >= 3 {
+                        touch.release()
+                    }
+                }
+            },
             _ => (),
         }
     }
@@ -402,8 +419,12 @@ impl<T: 'static + Clone> PointerHandler for State<T> {
         let mut updated_serial = false;
         for event in events {
             match event.kind {
-                PointerEventKind::Press { serial, .. }
-                | PointerEventKind::Release { serial, .. } => {
+                PointerEventKind::Press { serial, .. } => {
+                    updated_serial = true;
+                    seat_state.latest_serial = serial;
+                    seat_state.press_serial = Some(serial);
+                },
+                PointerEventKind::Release { serial, .. } => {
                     updated_serial = true;
                     seat_state.latest_serial = serial;
                 },
@@ -414,6 +435,83 @@ impl<T: 'static + Clone> PointerHandler for State<T> {
         // Only update the seat we're using when the serial got updated.
         if updated_serial {
             self.latest_seat = Some(seat_id);
+        }
+    }
+}
+
+impl<T: 'static + Clone> State<T> {
+    fn touched_seat(&mut self, touch: &WlTouch) -> Option<&mut ClipboardSeatState> {
+        let seat_id = touch.data::<TouchData>()?.seat().id();
+        let seat_state = self.seats.get_mut(&seat_id)?;
+        self.latest_seat = Some(seat_id);
+        Some(seat_state)
+    }
+}
+
+impl<T: 'static + Clone> TouchHandler for State<T> {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        touch: &WlTouch,
+        serial: u32,
+        _: u32,
+        _: WlSurface,
+        id: i32,
+        _: (f64, f64),
+    ) {
+        if let Some(seat_state) = self.touched_seat(touch) {
+            seat_state.latest_serial = serial;
+            // The first finger holds the grab that a drag has to name.
+            if seat_state.fingers.is_empty() {
+                seat_state.press_serial = Some(serial);
+            }
+            seat_state.fingers.push(id);
+        }
+    }
+
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        touch: &WlTouch,
+        serial: u32,
+        _: u32,
+        id: i32,
+    ) {
+        if let Some(seat_state) = self.touched_seat(touch) {
+            seat_state.latest_serial = serial;
+            seat_state.fingers.retain(|finger| *finger != id);
+        }
+    }
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: u32,
+        _: i32,
+        _: (f64, f64),
+    ) {
+    }
+
+    fn shape(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: i32,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, _: i32, _: f64) {}
+
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &WlTouch) {
+        if let Some(seat_state) = self.touched_seat(touch) {
+            seat_state.fingers.clear();
         }
     }
 }
@@ -730,6 +828,7 @@ delegate_output!(@<T: 'static + Clone> State<T>);
 delegate_shm!(@<T: 'static + Clone> State<T>);
 delegate_seat!(@<T: 'static + Clone> State<T>);
 delegate_pointer!(@<T: 'static + Clone> State<T>);
+delegate_touch!(@<T: 'static + Clone> State<T>);
 delegate_data_device!(@<T: 'static + Clone> State<T>);
 delegate_primary_selection!(@<T: 'static + Clone> State<T>);
 delegate_registry!(@<T: 'static + Clone> State<T>);
@@ -746,12 +845,18 @@ pub enum Target {
 pub(crate) struct ClipboardSeatState {
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
+    touch: Option<WlTouch>,
     pub(crate) data_device: Option<DataDevice>,
     primary_device: Option<PrimarySelectionDevice>,
     pub(crate) has_focus: bool,
 
     /// The latest serial used to set the selection content.
     pub(crate) latest_serial: u32,
+    /// The serial of the button press or the touch that a drag can start from. A drag
+    /// that names any other serial, like one of the keyboard, is denied.
+    pub(crate) press_serial: Option<u32>,
+    /// The fingers that are down on a surface of this client.
+    pub(crate) fingers: Vec<i32>,
 }
 
 impl Drop for ClipboardSeatState {
@@ -765,6 +870,12 @@ impl Drop for ClipboardSeatState {
         if let Some(pointer) = self.pointer.take() {
             if pointer.version() >= 3 {
                 pointer.release();
+            }
+        }
+
+        if let Some(touch) = self.touch.take() {
+            if touch.version() >= 3 {
+                touch.release();
             }
         }
     }

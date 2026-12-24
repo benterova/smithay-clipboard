@@ -3,19 +3,19 @@ use std::io::{Error, ErrorKind, Read, Write};
 use std::mem;
 use std::os::unix::io::AsRawFd;
 
+use sctk::data_device_manager::WritePipe;
 use sctk::data_device_manager::data_offer::DragOffer;
 use sctk::data_device_manager::data_source::DragSource;
-use sctk::data_device_manager::WritePipe;
 use sctk::reexports::calloop::PostAction;
+use sctk::reexports::client::Proxy;
 use sctk::reexports::client::protocol::wl_data_device::WlDataDevice;
 use sctk::reexports::client::protocol::wl_data_device_manager::DndAction;
 use sctk::reexports::client::protocol::wl_shm::Format;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
-use sctk::reexports::client::Proxy;
 use wayland_backend::client::ObjectId;
 
 use crate::mime::{AsMimeTypes, MimeType};
-use crate::state::{set_non_blocking, State};
+use crate::state::{State, set_non_blocking};
 
 use super::{DndDestinationRectangle, DndEvent, DndRequest, DndSurface, Icon, OfferEvent};
 
@@ -130,12 +130,15 @@ where
                             ));
                         }
                         if let Some(tx) = self.dnd_state.sender.as_ref() {
-                            _ = tx.send(DndEvent::Offer(Some(dest.id), OfferEvent::Enter {
-                                x,
-                                y,
-                                surface: s.s.clone(),
-                                mime_types: dest.mime_types.clone(),
-                            }));
+                            _ = tx.send(DndEvent::Offer(
+                                Some(dest.id),
+                                OfferEvent::Enter {
+                                    x,
+                                    y,
+                                    surface: s.s.clone(),
+                                    mime_types: dest.mime_types.clone(),
+                                },
+                            ));
 
                             _ = tx.send(DndEvent::Offer(
                                 Some(dest.id),
@@ -232,12 +235,10 @@ where
             return;
         };
         // TODO accept mime / action
-        _ = tx.send(DndEvent::Offer(id, super::OfferEvent::Enter {
-            x,
-            y,
-            surface: surface.s,
-            mime_types: Vec::new(),
-        }));
+        _ = tx.send(DndEvent::Offer(
+            id,
+            super::OfferEvent::Enter { x, y, surface: surface.s, mime_types: Vec::new() },
+        ));
     }
 
     pub(crate) fn offer_motion(&mut self, x: f64, y: f64, wl_data_device: &WlDataDevice) {
@@ -320,7 +321,9 @@ where
             .seats
             .get_mut(latest)
             .ok_or_else(|| Error::new(ErrorKind::Other, "active seat lost"))?;
-        let serial = seat.latest_serial;
+        let serial = seat.press_serial.unwrap_or(seat.latest_serial);
+        // From here on the compositor has the finger, and may not tell when it is lifted.
+        seat.fingers.clear();
 
         let data_device = seat
             .data_device
@@ -456,10 +459,13 @@ where
                                 .reply_tx
                                 .send(Ok((mem::take(&mut content), mem::take(&mut mime_type))));
                         } else if let Some(tx) = state.dnd_state.sender.as_ref() {
-                            let _ = tx.send(DndEvent::Offer(cur_id, OfferEvent::Data {
-                                data: mem::take(&mut content),
-                                mime_type: mem::take(&mut mime_type),
-                            }));
+                            let _ = tx.send(DndEvent::Offer(
+                                cur_id,
+                                OfferEvent::Data {
+                                    data: mem::take(&mut content),
+                                    mime_type: mem::take(&mut mime_type),
+                                },
+                            ));
                         }
                         break PostAction::Remove;
                     },
